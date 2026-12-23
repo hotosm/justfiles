@@ -90,9 +90,33 @@ publish registry="": build
   fi
 
   echo "📤 Pushing to: oci://$REGISTRY"
-  helm push "$CHART_FILE" "oci://$REGISTRY"
+  # GHCR can briefly return 404 for a manifest it just accepted, which fails
+  # the tag step of `helm push`. Retry on that error only.
+  # See: https://github.com/ai-openshell/openshell/issues/4577
+  MAX_ATTEMPTS=5
+  for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+      if OUTPUT=$(helm push "$CHART_FILE" "oci://$REGISTRY" 2>&1); then
+          echo "$OUTPUT"
+          echo "✅ Chart published!"
+          exit 0
+      fi
+      echo "$OUTPUT"
 
-  echo "✅ Chart published!"
+      if ! grep -q 'failed to perform "Tag" on destination.*not found' <<< "$OUTPUT"; then
+          echo "❌ Chart push failed."
+          exit 1
+      fi
+
+      if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+          DELAY=$((attempt * 10))
+          echo "⚠️ Tagging failed (attempt $attempt/$MAX_ATTEMPTS). Retrying in ${DELAY}s..."
+          sleep "$DELAY"
+      fi
+  done
+
+  echo "❌ Chart push failed after $MAX_ATTEMPTS attempts."
+  echo "   This is usually temporary, try re-running the workflow."
+  exit 1
 
 # Build the Helm chart: lint, update deps, test, and package
 build: _install-helm lint dependencies package
